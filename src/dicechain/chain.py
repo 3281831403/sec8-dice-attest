@@ -14,7 +14,7 @@ import re
 STAGES = ("received", "parsed", "linked", "derived", "verified")
 DEFAULT_LABEL = "dice"
 
-_HEX64 = re.compile(r"[0-9a-fA-F]{64}\Z")
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX = re.compile(r"[0-9a-f]+\Z")
 _LAYER_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\Z")
 LAYER_FIELDS = {"id", "fwid", "parent", "cdi", "nonce", "label"}
@@ -76,6 +76,8 @@ def parse_chain(chain):
         raise ValueError("a DICE chain needs at least one layer")
     layers = [parse_layer(item) for item in chain]
     identifiers = [layer["id"] for layer in layers]
+    if len(set(identifiers)) != len(identifiers):
+        raise ValueError("duplicate layer id")
     return layers
 
 
@@ -84,26 +86,39 @@ def link_chain(chain):
     layers = parse_chain(chain)
     for index, layer in enumerate(layers):
         if index == 0:
+            if layer["parent"] is not None:
+                raise ValueError("chain head must have an empty parent")
             continue
+        expected = layers[index - 1]["id"]
+        if layer["parent"] != expected:
+            raise ValueError(
+                "layer %s must name parent %s" % (layer["id"], expected)
+            )
     return layers
 
 
 def derive_cdi(secret, fwid, label=DEFAULT_LABEL):
-    """Derive the next CDI from the previous secret and a firmware id."""
+    """Derive the next CDI from the previous secret and a firmware id.
+
+    The label, the previous secret and the current firmware id are hashed in
+    that order as raw bytes -- the firmware id is never fed in as hex text.
+    """
     secret_bytes = _hex_bytes(secret, "CDI secret")
     fwid_bytes = _hex_bytes(fwid, "firmware id", 32)
-    material = _label(label).encode("utf-8") + fwid.encode("ascii") + secret_bytes
+    material = _label(label).encode("utf-8") + secret_bytes + fwid_bytes
     return hashlib.sha256(material).hexdigest()
 
 
 def verify_chain(chain, secret):
-    """Recompute every CDI along a DICE chain."""
+    """Recompute every CDI along a DICE chain, root and leaf included."""
     layers = link_chain(chain)
     current = derive_cdi(secret, layers[0]["fwid"], layers[0]["label"])
+    if current != layers[0]["cdi"]:
+        raise ValueError("CDI of layer %s does not match" % layers[0]["id"])
     for index in range(1, len(layers)):
         layer = layers[index]
         current = derive_cdi(current, layer["fwid"], layer["label"])
-        if index < len(layers) - 1 and current != layer["cdi"]:
+        if current != layer["cdi"]:
             raise ValueError("CDI of layer %s does not match" % layer["id"])
     return {"layers": len(layers), "leaf_cdi": current}
 
@@ -133,7 +148,7 @@ def advance_chain(session, stage, payload=None):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target <= current:
+    if target != current + 1:
         raise ValueError("attestation stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "parsed":
@@ -162,6 +177,10 @@ def advance_chain(session, stage, payload=None):
         leaf = state["layers"][-1]
         if leaf["nonce"] is None:
             raise ValueError("leaf layer carries no nonce")
+        if _hex_bytes(leaf["nonce"], "leaf nonce") != _hex_bytes(
+            state["nonce"], "attestation nonce"
+        ):
+            raise ValueError("leaf nonce does not match the challenge")
         state["verified"] = True
     state["stage"] = stage
     return state
